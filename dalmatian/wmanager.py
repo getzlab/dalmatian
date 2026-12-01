@@ -7,6 +7,8 @@ from collections import defaultdict, namedtuple
 import functools
 import numbers
 from datetime import datetime
+import random
+import time
 import warnings
 from contextlib import contextmanager, ExitStack
 import traceback
@@ -74,6 +76,41 @@ def _batch_update_entities(namespace, workspace, json_body):
     uri = f"https://rawls.dsde-prod.broadinstitute.org/api/workspaces/{namespace}/{workspace}/entities/batchUpdate"
 
     return firecloud.api.__post(uri, headers=headers, json=json_body)
+
+# How many times, in all, an entity update is sent while Rawls refuses it over a
+# concurrent modification, and the longest wait before any one of them (seconds).
+CONCURRENT_MODIFICATION_TRIES = 6
+CONCURRENT_MODIFICATION_MAX_WAIT = 30
+
+def _is_concurrent_modification(response):
+    """
+    Whether Rawls refused an entity update because another update of the same
+    entity was committed while this one ran: a 500 RawlsConcurrentModificationException,
+    "Detected concurrent modifications to entity ... Please retry this operation."
+    Nothing of the refused update is applied.
+    """
+    return response.status_code >= 400 and "concurrentmodification" in response.text.lower().replace(" ", "")
+
+def _retry_concurrent_modification(update):
+    """
+    The response of `update()`, which is called again, after a random and growing
+    wait, for as long as Rawls refuses it over a concurrent modification.
+
+    Updates of one entity that arrive together are refused all but one, whatever
+    attributes they set: tasks that finish in the same second and each write
+    their own columns of one pair. The refusal is not a failed update, and says
+    nothing about the endpoint, so it is neither reported as an error nor a
+    reason to fall back to another one. The wait is random so that the updates
+    refused together do not come back together.
+    """
+    for attempt in range(1, CONCURRENT_MODIFICATION_TRIES + 1):
+        response = update()
+        if attempt == CONCURRENT_MODIFICATION_TRIES or not _is_concurrent_modification(response):
+            return response
+        wait = random.uniform(0.5, min(CONCURRENT_MODIFICATION_MAX_WAIT, 2 ** attempt))
+        print(f"Another update of the same entity was committed first; trying again in {wait:.1f} s "
+              f"(attempt {attempt} of {CONCURRENT_MODIFICATION_TRIES})")
+        time.sleep(wait)
 
 #------------------------------------------------------------------------------
 # Hound Conflict Helper
@@ -1983,7 +2020,8 @@ class WorkspaceManager(object):
             raise ValueError('Unsupported input format.')
 
         # try rawls batch call if available
-        r = _batch_update_entities(self.namespace, self.workspace, attr_list)
+        r = _retry_concurrent_modification(
+            lambda: _batch_update_entities(self.namespace, self.workspace, attr_list))
         try:
             if r.status_code == 204:
                 if isinstance(attrs, pd.DataFrame):
@@ -1998,13 +2036,13 @@ class WorkspaceManager(object):
             traceback.print_exc()
             print("Failed to use batch update endpoint; switching to slower fallback")
             for update in attr_list:
-                r = firecloud.api.update_entity(
+                r = _retry_concurrent_modification(lambda: firecloud.api.update_entity(
                     self.namespace,
                     self.workspace,
                     update['entityType'],
                     update['name'],
                     update['operations']
-                )
+                ))
                 if r.status_code == 200:
                     print(f"Successfully updated {update['name']}.")
                 elif r.status_code >= 400:
